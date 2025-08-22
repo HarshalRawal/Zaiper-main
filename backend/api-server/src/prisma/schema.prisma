@@ -1,0 +1,288 @@
+// -----------------------------
+// Prisma boilerplate
+// -----------------------------
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------
+// Enums
+// -----------------------------
+enum WorkflowStatus {
+  DRAFT
+  ACTIVE
+  DISABLED
+}
+
+enum TriggerType {
+  WEBHOOK   // generic inbound webhook OR app-backed webhook
+  POLLING   // requires an app + appTrigger
+}
+
+enum StepType {
+  ACTION    // call an external app action
+  FILTER    // conditional gate
+  DELAY     // wait/sleep/until
+  CODE      // custom code step
+}
+
+enum RunStatus {
+  PENDING
+  RUNNING
+  SUCCESS
+  ERROR
+  CANCELED
+}
+
+// -----------------------------
+// Auth / Users (minimal)
+// -----------------------------
+model User {
+  id            String           @id @default(cuid())
+  email         String           @unique
+  name          String?
+  password      String?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  // Relations
+  workflows     Workflow[]
+  connections   AppConnection[]
+}
+
+// -----------------------------
+// App Catalog (integrations spec)
+// -----------------------------
+model App {
+  id            String         @id @default(cuid())
+  slug          String         @unique            // e.g., "slack", "google-sheets"
+  name          String                           // display name
+  description   String?
+  logoUrl       String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  // Relations
+  triggers      AppTrigger[]
+  actions       AppAction[]
+  connections   AppConnection[]
+  triggerRefs   Trigger[]      // triggers that reference this app
+  steps         Step[]         // steps that use this app
+}
+
+model AppTrigger {
+  id           String     @id @default(cuid())
+  appId        String
+  key          String                        // e.g., "new_row"
+  name         String
+  description  String?
+  // JSON Schema describing trigger config for this catalog entry
+  configSchema Json
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  // Relations
+  app          App        @relation(fields: [appId], references: [id], onDelete: Cascade)
+  triggers     Trigger[]  // triggers that use this app trigger
+
+  @@unique([appId, key])
+  @@index([appId])
+}
+
+model AppAction {
+  id           String    @id @default(cuid())
+  appId        String
+  key          String                        // e.g., "send_message"
+  name         String
+  description  String?
+  // JSON Schema describing action params
+  configSchema Json
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Relations
+  app          App       @relation(fields: [appId], references: [id], onDelete: Cascade)
+  steps        Step[]    // steps that use this app action
+
+  @@unique([appId, key])
+  @@index([appId])
+}
+
+// -----------------------------
+// User connections to Apps (OAuth/API keys)
+// -----------------------------
+model AppConnection {
+  id           String    @id @default(cuid())
+  userId       String
+  appId        String
+  label        String?                 // "Work Slack", "Personal Gmail"
+  // Store encrypted; or split into token fields as needed
+  credentials  Json
+  accessToken  String?
+  refreshToken String?
+  expiresAt    DateTime?
+  scopes       String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Relations
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  app          App       @relation(fields: [appId], references: [id], onDelete: Cascade)
+  steps        Step[]    // steps that use this connection
+
+  @@index([userId, appId])
+  @@index([userId])
+}
+
+// -----------------------------
+// Workflow Authoring
+// -----------------------------
+model Workflow {
+  id          String          @id @default(cuid())
+  name        String
+  description String?
+  status      WorkflowStatus  @default(DRAFT)
+  ownerId     String
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  // Relations
+  owner       User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  trigger     Trigger?
+  steps       Step[]
+  runs        WorkflowRun[]
+  logs        WorkflowLog[]
+
+  @@index([ownerId, status])
+  @@index([status])
+}
+
+model Trigger {
+  id             String        @id @default(cuid())
+  workflowId     String        @unique            // enforce one trigger per workflow
+  type           TriggerType
+
+  // For APP-backed triggers (required for POLLING; optional for WEBHOOK)
+  appId          String?
+  appTriggerId   String?
+  key            String                            // event key ("incoming_webhook", "new_row")
+
+  // Opaque config blob, validated per (type, key) and/or AppTrigger.configSchema
+  config         Json
+
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  // Relations
+  workflow       Workflow      @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  app            App?          @relation(fields: [appId], references: [id], onDelete: SetNull)
+  appTrigger     AppTrigger?   @relation(fields: [appTriggerId], references: [id], onDelete: SetNull)
+  webhook        WebhookEndpoint?
+
+  @@index([type, key])
+  @@index([type, appId, key])
+}
+
+// Only used when Trigger.type = WEBHOOK
+model WebhookEndpoint {
+  id          String   @id @default(cuid())
+  triggerId   String   @unique
+  publicPath  String   @unique          // short slug for URL: /hooks/:publicPath
+  secret      String                    // HMAC secret for signature verification
+  createdAt   DateTime @default(now())
+
+  // Relations
+  trigger     Trigger  @relation(fields: [triggerId], references: [id], onDelete: Cascade)
+}
+
+// Linear steps v1; add Edge model later for branching if needed
+model Step {
+  id             String          @id @default(cuid())
+  workflowId     String
+  index          Int             // 0..N-1 in execution order
+
+  type           StepType
+  appId          String?         // null for FILTER/DELAY/CODE
+  appActionId    String?         // null for non-ACTION steps
+  actionKey      String?         // denormalized from AppAction.key for fast lookup
+  params         Json            // validated against AppAction.configSchema or internal schema
+  connectionId   String?         // which AppConnection to use for ACTION
+  retryPolicy    Json?           // { "max": 3, "backoffMs": 2000 }
+
+  // Relations
+  workflow       Workflow        @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  app            App?            @relation(fields: [appId], references: [id], onDelete: SetNull)
+  appAction      AppAction?      @relation(fields: [appActionId], references: [id], onDelete: SetNull)
+  connection     AppConnection?  @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  stepRuns       StepRun[]
+
+  @@unique([workflowId, index])  // guarantees clean linear pipeline
+  @@index([workflowId])
+  @@index([type])
+}
+
+// -----------------------------
+// Runtime: Runs & StepRuns (observability, retries)
+// -----------------------------
+model WorkflowRun {
+  id            String        @id @default(cuid())
+  workflowId    String
+  status        RunStatus     @default(PENDING)
+  triggerEvent  Json
+  startedAt     DateTime      @default(now())
+  finishedAt    DateTime?
+  error         String?
+
+  // Relations
+  workflow      Workflow      @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  stepRuns      StepRun[]
+  logs          WorkflowLog[] @relation("RunLogs")
+
+  @@index([workflowId, status])
+  @@index([startedAt])
+}
+
+model StepRun {
+  id             String      @id @default(cuid())
+  workflowRunId  String
+  stepId         String?     // keep history even if step definition is deleted
+  status         RunStatus   @default(PENDING)
+  attempt        Int         @default(0)
+  input          Json?
+  output         Json?
+  error          String?
+  startedAt      DateTime    @default(now())
+  finishedAt     DateTime?
+
+  // Relations
+  workflowRun    WorkflowRun @relation(fields: [workflowRunId], references: [id], onDelete: Cascade)
+  step           Step?       @relation(fields: [stepId], references: [id], onDelete: SetNull)
+
+  @@index([workflowRunId])
+  @@index([workflowRunId, status])
+}
+
+// -----------------------------
+// Logs (append-only, optional but handy)
+// -----------------------------
+model WorkflowLog {
+  id          String       @id @default(cuid())
+  workflowId  String
+  runId       String?
+  level       String                 // "INFO" | "WARN" | "ERROR"
+  message     String
+  meta        Json?
+  createdAt   DateTime     @default(now())
+
+  // Relations
+  workflow    Workflow     @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  workflowRun WorkflowRun? @relation("RunLogs", fields: [runId], references: [id], onDelete: SetNull)
+
+  @@index([workflowId, createdAt])
+  @@index([runId])
+}
